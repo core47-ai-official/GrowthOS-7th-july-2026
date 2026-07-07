@@ -17,6 +17,7 @@ import { MarkPaidDialog } from './MarkPaidDialog';
 import { logAdminAction } from '@/lib/activity-logger';
 import { useAuth } from '@/hooks/useAuth';
 import { fetchAll } from '@/lib/fetch-all';
+import { TablePager } from '@/components/common/TablePager';
 
 
 interface InvoiceRecord {
@@ -42,10 +43,13 @@ interface PaymentStats {
   avgPaymentAmount: number;
   pendingAmount: number;
   overdueAmount: number;
+  refundedCount: number;
+  refundedAmount: number;
 }
 
 export const PaymentReports = () => {
   const [records, setRecords] = useState<InvoiceRecord[]>([]);
+  const [refundsInRange, setRefundsInRange] = useState<{ amount: number; courseId: string | null }[]>([]);
   const [loading, setLoading] = useState(true);
   const [tableLoading, setTableLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
@@ -63,7 +67,7 @@ export const PaymentReports = () => {
   const [courses, setCourses] = useState<{ id: string; title: string }[]>([]);
   const [currency, setCurrency] = useState('PKR');
   const [currentPage, setCurrentPage] = useState(1);
-  const itemsPerPage = 10;
+  const itemsPerPage = 50;
 
   const [extensionDate, setExtensionDate] = useState<Date | undefined>();
   const [extensionPopoverOpen, setExtensionPopoverOpen] = useState<string | null>(null);
@@ -155,6 +159,27 @@ export const PaymentReports = () => {
         });
 
       setRecords(processed);
+
+      // Fetch refunds independently by refunded_at within selected range (ignores due/issue date)
+      if (!hasSearch) {
+        const refunds = await fetchAll((from, to) =>
+          supabase
+            .from('invoices')
+            .select('refund_amount, amount, course_id, refunded_at')
+            .eq('status', 'refunded')
+            .gte('refunded_at', fromIso)
+            .lte('refunded_at', toIso)
+            .range(from, to)
+        );
+        setRefundsInRange(
+          (refunds || []).map((r: any) => ({
+            amount: Number(r.refund_amount ?? r.amount ?? 0),
+            courseId: r.course_id || null,
+          }))
+        );
+      } else {
+        setRefundsInRange([]);
+      }
     } catch (e: any) {
       console.error(e);
       toast({ title: 'Error', description: 'Failed to load payment data', variant: 'destructive' });
@@ -216,6 +241,10 @@ export const PaymentReports = () => {
         return eff && new Date(eff) < now;
       })
       .reduce((s, r) => s + r.amount, 0);
+    const refundsFiltered = refundsInRange.filter(r =>
+      courseFilter === 'all' || r.courseId === courseFilter
+    );
+    const refundedAmount = refundsFiltered.reduce((s, r) => s + r.amount, 0);
     return {
       totalPayments: paid.length,
       totalAmount,
@@ -223,11 +252,19 @@ export const PaymentReports = () => {
       avgPaymentAmount: paid.length > 0 ? totalAmount / paid.length : 0,
       pendingAmount,
       overdueAmount,
+      refundedCount: refundsFiltered.length,
+      refundedAmount,
     };
-  }, [filteredRecords]);
+  }, [filteredRecords, refundsInRange, courseFilter]);
 
-  const totalPages = Math.ceil(filteredRecords.length / itemsPerPage);
-  const paginated = filteredRecords.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+  const sortedRecords = useMemo(() => {
+    return [...filteredRecords].sort((a, b) => {
+      if (a.studentId !== b.studentId) return a.studentId.localeCompare(b.studentId);
+      return a.installmentNumber - b.installmentNumber;
+    });
+  }, [filteredRecords]);
+  const totalPages = Math.ceil(sortedRecords.length / itemsPerPage);
+  const paginated = sortedRecords.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
   const formatCurrency = (amount: number) =>
     new Intl.NumberFormat('en-PK', { style: 'currency', currency, minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(amount);
@@ -448,8 +485,8 @@ export const PaymentReports = () => {
         </Card>
       </div>
 
-      {/* Secondary Stat Row: Pending / Overdue */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      {/* Secondary Stat Row: Pending / Overdue / Refunds */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <Card className="border-l-4 border-l-yellow-500">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground flex items-center gap-2">
@@ -470,6 +507,17 @@ export const PaymentReports = () => {
           <CardContent>
             <div className="text-2xl font-bold text-red-600">{formatCurrency(stats.overdueAmount)}</div>
             <p className="text-xs text-muted-foreground">Past due in range</p>
+          </CardContent>
+        </Card>
+        <Card className="border-l-4 border-l-purple-500">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground flex items-center gap-2">
+              <Undo2 className="h-4 w-4" /> Refunds
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold text-purple-600">{formatCurrency(stats.refundedAmount)}</div>
+            <p className="text-xs text-muted-foreground">{stats.refundedCount} refunded {stats.refundedCount === 1 ? 'invoice' : 'invoices'}</p>
           </CardContent>
         </Card>
       </div>
@@ -710,19 +758,16 @@ export const PaymentReports = () => {
           </Table>
         </CardContent>
 
-        {totalPages > 1 && (
-          <div className="flex items-center justify-between p-4 border-t">
-            <p className="text-sm text-muted-foreground">Page {currentPage} of {totalPages}</p>
-            <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={() => setCurrentPage(p => Math.max(1, p - 1))} disabled={currentPage === 1}>
-                <ChevronLeft className="h-4 w-4" /> Previous
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))} disabled={currentPage === totalPages}>
-                Next <ChevronRight className="h-4 w-4" />
-              </Button>
-            </div>
-          </div>
-        )}
+        <div className="px-4 border-t">
+          <TablePager
+            page={currentPage}
+            pageCount={totalPages}
+            totalItems={sortedRecords.length}
+            pageSize={itemsPerPage}
+            onPageChange={setCurrentPage}
+            itemLabel="invoices"
+          />
+        </div>
       </Card>
 
       {refundContext && (
